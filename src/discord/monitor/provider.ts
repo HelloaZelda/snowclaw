@@ -1,4 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import { inspect } from "node:util";
+import { createRequire } from "node:module";
 import { Client } from "@buape/carbon";
 import { GatewayIntents, GatewayPlugin } from "@buape/carbon/gateway";
 import { Routes } from "discord-api-types/v10";
@@ -40,6 +43,8 @@ import {
 } from "./native-command.js";
 import { createExecApprovalButton, DiscordExecApprovalHandler } from "./exec-approvals.js";
 
+let discordWsProxyPatched = false;
+
 export type MonitorDiscordOpts = {
   token?: string;
   accountId?: string;
@@ -64,6 +69,85 @@ function summarizeGuilds(entries?: Record<string, unknown>) {
   const sample = keys.slice(0, 4);
   const suffix = keys.length > sample.length ? ` (+${keys.length - sample.length})` : "";
   return `${sample.join(", ")}${suffix}`;
+}
+
+function resolveProxyUrl() {
+  return (
+    process.env.OPENCLAW_HTTP_PROXY ??
+    process.env.HTTPS_PROXY ??
+    process.env.HTTP_PROXY ??
+    process.env.ALL_PROXY ??
+    ""
+  );
+}
+
+function findProxyAgentModule(): string | null {
+  try {
+    const pnpmRoot = path.join(process.cwd(), "node_modules", ".pnpm");
+    const entries = fs.readdirSync(pnpmRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (!entry.name.startsWith("proxy-agent@")) continue;
+      const candidate = path.join(pnpmRoot, entry.name, "node_modules", "proxy-agent");
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {
+    // best effort
+  }
+  return null;
+}
+
+function resolveWsModulePath(): string | null {
+  try {
+    const pnpmRoot = path.join(process.cwd(), "node_modules", ".pnpm");
+    const entries = fs.readdirSync(pnpmRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (!entry.name.startsWith("ws@")) continue;
+      const candidate = path.join(pnpmRoot, entry.name, "node_modules", "ws");
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    const require = createRequire(import.meta.url);
+    return require.resolve("ws");
+  } catch {
+    return null;
+  }
+}
+
+function patchDiscordWebSocketProxy(runtime: RuntimeEnv) {
+  if (discordWsProxyPatched) return;
+  const proxyUrl = resolveProxyUrl();
+  if (!proxyUrl) return;
+  const proxyAgentModule = findProxyAgentModule();
+  if (!proxyAgentModule) {
+    runtime.log?.(warn("discord: proxy url set but proxy-agent module not found"));
+    return;
+  }
+  const wsModulePath = resolveWsModulePath();
+  if (!wsModulePath) {
+    runtime.log?.(warn("discord: proxy url set but ws module not found"));
+    return;
+  }
+  try {
+    const require = createRequire(import.meta.url);
+    const { ProxyAgent } = require(proxyAgentModule) as { ProxyAgent?: new (url: string) => unknown };
+    const WebSocket = require(wsModulePath) as new (url: string, options?: unknown) => unknown;
+    if (!ProxyAgent || !WebSocket) {
+      runtime.log?.(warn("discord: proxy url set but required modules are unavailable"));
+      return;
+    }
+    const agent = new ProxyAgent(proxyUrl);
+    const gatewayProto = GatewayPlugin.prototype as unknown as {
+      createWebSocket?: (url: string) => unknown;
+    };
+    gatewayProto.createWebSocket = function createWebSocket(url: string) {
+      return new WebSocket(url, { agent }) as never;
+    };
+    discordWsProxyPatched = true;
+    runtime.log?.(warn("discord: websocket proxy enabled via proxy-agent"));
+  } catch (error) {
+    runtime.log?.(warn(`discord: failed to enable websocket proxy (${formatErrorMessage(error)})`));
+  }
 }
 
 async function deployDiscordCommands(params: {
@@ -149,6 +233,8 @@ export async function monitorDiscordProvider(opts: MonitorDiscordOpts = {}) {
       throw new Error(`exit ${code}`);
     },
   };
+
+  patchDiscordWebSocketProxy(runtime);
 
   const discordCfg = account.config;
   const dmConfig = discordCfg.dm;
